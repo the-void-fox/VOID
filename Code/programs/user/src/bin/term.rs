@@ -1738,21 +1738,40 @@ pub extern "C" fn _start(_a0: usize, _a1: usize) -> ! {
                 // окно: 900×496×4 ≈ 1,79 МБ на каждую строчку вывода. Отсюда и «help печатает
                 // по три строки с паузами», и нехватка памяти после десятка кадров.
                 if out.windowed() {
-                    let mut i = 0;
-                    while i < dirty.len() {
-                        let first = dirty[i];
-                        let mut last = first;
-                        while i + 1 < dirty.len() && dirty[i + 1] == last + 1 {
-                            i += 1;
-                            last = dirty[i];
+                    match scrolled {
+                        // БЫЛА ПРОКРУТКА — объявляем ОДНОЙ областью: сдвинутая полоса плюс всё
+                        // новое. Двумя объявлениями композитор показывает два кадра, и глаз
+                        // видит рассинхрон: сперва сменились три нижние строки, потом уехало
+                        // остальное. Кадр у прокрутки один, значит и область одна.
+                        Some((sy0, sy1)) => {
+                            let mut y0 = sy0;
+                            let mut y1 = sy1;
+                            if let (Some(&f), Some(&l)) = (dirty.first(), dirty.last()) {
+                                y0 = y0.min(f * ch);
+                                y1 = y1.max((l + 1) * ch);
+                            }
+                            out.present_rows(&info, y0, y1.min(info.height));
                         }
-                        i += 1;
-                        out.present_rows(&info, first * ch, ((last + 1) * ch).min(info.height));
-                    }
-                    // И область прокрутки — последней: к этому мигу новые строки уже
-                    // нарисованы, и композитор покажет готовый кадр, а не половину.
-                    if let Some((y0, y1)) = scrolled {
-                        out.present_rows(&info, y0, y1.min(info.height));
+                        // Обычный вывод: по полосам подряд идущих строк. Одна область «от
+                        // первой до последней» захватила бы весь экран — строку вывода и
+                        // статус-бар внизу, то есть всё между ними.
+                        None => {
+                            let mut i = 0;
+                            while i < dirty.len() {
+                                let first = dirty[i];
+                                let mut last = first;
+                                while i + 1 < dirty.len() && dirty[i + 1] == last + 1 {
+                                    i += 1;
+                                    last = dirty[i];
+                                }
+                                i += 1;
+                                out.present_rows(
+                                    &info,
+                                    first * ch,
+                                    ((last + 1) * ch).min(info.height),
+                                );
+                            }
+                        }
                     }
                 }
             }
