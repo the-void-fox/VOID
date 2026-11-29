@@ -181,7 +181,9 @@ pub fn ext_detach(pid: usize) {
 /// переподнимает себя драйвер — тем же путём, что при загрузке (Веха 245).
 static POWER_LOST: AtomicBool = AtomicBool::new(false);
 
-/// Сказать драйверу (когда спросит), что железо теряло питание.
+/// Сказать драйверу (когда спросит), что железо теряло питание. Зовёт пробуждение, а оно
+/// бывает только на x86 — на riscv-virt сна у нас нет.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub fn mark_power_lost() {
     POWER_LOST.store(true, Ordering::Relaxed);
 }
