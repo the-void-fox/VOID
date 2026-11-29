@@ -201,6 +201,13 @@ enum State {
 }
 
 struct Proc {
+    /// ПОКОЛЕНИЕ слота: номер, не повторяющийся за всю жизнь системы.
+    ///
+    /// Номера процессов переиспользуются (слот умершего забирает следующий), и этого хватает
+    /// почти всем — кроме того, кто помнит процесс ДОЛЬШЕ его жизни. Надзор за службами
+    /// (`init::supervise`) помнит; без поколения он однажды решит, что служба жива, глядя на
+    /// чужой процесс, занявший её номер. Ровно это и случилось при первой проверке.
+    gen: u64,
     /// Токен адресного пространства ([`arch::space_token`]; на RISC-V — значение satp).
     space: usize,
     /// Веха 129 — какие области разделяемой памяти процесс держит отображёнными ([[shm]]).
@@ -846,6 +853,7 @@ fn create_process_locked(
     // утилизации группы), иначе вырасти. Индекс — он же лидер собственной группы.
     let idx = t.free_slots.pop().unwrap_or(t.procs.len());
     let proc = Proc {
+        gen: next_gen(),
         space: arch::space_token(root),
         frame,
         state: State::Runnable,
@@ -917,6 +925,7 @@ fn create_thread_locked(t: &mut Table, leader: usize, entry: usize, arg: usize, 
         (t.procs[leader].space, t.procs[leader].domain, t.procs[leader].group);
     let idx = t.procs.len();
     t.procs.push(Proc {
+        gen: next_gen(),
         space,
         frame,
         state: State::Runnable,
@@ -986,6 +995,25 @@ pub fn spawn_elf(name: &'static str, elf_bytes: &[u8], arg: usize) -> Result<usi
 
 
 /// Домен защиты (c-space) процесса — сюда ядро минтит его начальные capability до [`run`].
+fn next_gen() -> u64 {
+    static GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Поколение процесса — число, по которому его узнаю́т ПОСЛЕ смерти. Ноль — такого нет.
+pub fn incarnation(pid: usize) -> u64 {
+    let t = TABLE.lock();
+    if pid < t.procs.len() { t.procs[pid].gen } else { 0 }
+}
+
+/// Жив ли ТОТ САМЫЙ процесс (номер плюс поколение). Нужно надзору за службами
+/// (`init::supervise`): по пометке `restart` умершую службу поднимают заново, а номера
+/// процессов переиспользуются — без поколения надзор принял бы за неё соседа.
+pub fn alive(pid: usize, gen: u64) -> bool {
+    let t = TABLE.lock();
+    pid < t.procs.len() && t.procs[pid].gen == gen && t.procs[pid].state != State::Finished
+}
+
 pub fn domain(pid: usize) -> cap::DomainId {
     TABLE.lock().procs[pid].domain
 }

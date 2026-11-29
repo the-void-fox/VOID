@@ -37,6 +37,7 @@ use alloc::vec::Vec;
 
 use void_abi::Rights;
 
+use crate::sync::SpinLock;
 use crate::{arch, cap, object, println, proc};
 
 /// Корень-указатель активного поколения: его содержимое — ИМЯ поколения (`system/<имя>`).
@@ -214,9 +215,14 @@ service net-srv dev:net:rw clock arg:ntp=pool.ntp.org
 # Веха 202 — ЗВУК: драйвер Intel HDA обычным сервисом, под правом на окно регистров и DMA.
 # Машина без звуковой карты просто не поднимет его — строка при этом остаётся верной.
 service hda mmio:hda dma endpoint:posixfs:/etc/apps/hda
-# Веха 206 — РАЗВЕДКА беспроводной карты (ADR 0021, шаг 1): не драйвер, а чтение нескольких
-# регистров и отчёт в журнал. Машина без карты просто не поднимет её — строка остаётся верной.
-service wifi mmio:wifi dma store:r
+# Веха 206 — беспроводная карта (ADR 0021). Машина без карты просто не поднимет службу —
+# строка при этом остаётся верной.
+#
+# Веха 246 — токен `restart`: умершую службу поднимать заново. Нужен ей больше всех: сон
+# снимает с карты питание, и поднять её можно только с нуля — то есть запустив службу
+# заново. Пять попыток подряд, пауза две секунды, каждый подъём называется в журнале; падает
+# по кругу — система скажет об этом и перестанет.
+service wifi mmio:wifi dma store:r restart
 # Веха 236 — ИНТЕРПРЕТАТОР AML (ADR 0025): батарея, крышка, адаптер питания. Пока не служба, а
 # проба подъёма — поднимает uACPI по таблицам этой машины, спрашивает устройства и печатает
 # ответ, после чего выходит. Машина без батареи (настольная, QEMU) честно скажет, что их не
@@ -569,8 +575,161 @@ fn mint_cap(pid: usize, token: &str, services: &[(String, usize)]) -> Option<usi
 /// Разобрать и исполнить конфиг: поднять каждую запись (`service`/`shell`), сминтить её права,
 /// разложить их как `a0`/`a1`/стартовые (контракт Вехи 30). Первый два права дублируются в
 /// регистры запуска — как раньше делал `shell_session` руками.
+/// Службы, которые просили поднимать заново, и строка конфига каждой.
+///
+/// **Почему это здесь, а не в самой службе.** Чтобы Wi-Fi ожил после сна, его карту надо
+/// поднимать С НУЛЯ: сон снимает питание, и кольца, ключи, связь с точкой — всё теряется.
+/// А «поднять службу с нуля» и означает «запустить её заново». Городить это внутри каждой
+/// службы значило бы писать рукописную копию перезапуска — хуже и по разу на службу.
+///
+/// Пометка живёт в КОНФИГЕ (`restart` в строке сервиса), потому что это решение владельца:
+/// служба не знает, нужна ли она системе настолько, чтобы её воскрешать.
+struct Watched {
+    pid: usize,
+    gen: u64,
+    line: String,
+    /// Сколько раз подряд поднимали. Обнуляется не от любого признака жизни, а только когда
+    /// служба ПРОЖИЛА достаточно: падающая каждые десять секунд иначе воскресала бы вечно.
+    tries: u32,
+    /// Когда её подняли (по монотонным часам).
+    started: u64,
+    /// Когда можно поднимать (пауза после смерти). Ноль — смерть ещё не замечена.
+    not_before: u64,
+    /// Сдались. Говорим об этом ОДИН раз: повторять в каждом обороте значит утопить журнал.
+    gave_up: bool,
+    /// Пожила ли служба хоть раз по-настоящему. Если НЕТ и она сразу умерла — поднимать её
+    /// бессмысленно: это не падение, а «железа нет» или «строка в конфиге не та». Ровно так
+    /// ведёт себя служба Wi-Fi на машине без беспроводной карты — в QEMU, например.
+    ever_lived: bool,
+}
+
+static WATCHED: SpinLock<Vec<Watched>> = SpinLock::new(Vec::new());
+/// Надзирать ли вообще. Отдельным флажком, чтобы холостой путь не брал замок зря.
+static WATCHED_EMPTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Сколько раз подряд поднимать, прежде чем признать, что служба не живёт. Падение по кругу
+/// жжёт процессор и топит журнал; молча сдаваться тоже нельзя — поэтому и предел, и строка.
+const RESTART_TRIES: u32 = 5;
+/// Пауза перед подъёмом: карте после сна нужно время, а падающей службе — не устраивать гонку.
+const RESTART_PAUSE_NS: u64 = 2_000_000_000;
+/// Сколько служба должна прожить, чтобы считаться поднявшейся (а не умершей на старте).
+const RESTART_ALIVE_NS: u64 = 2_000_000_000;
+/// Сколько служба должна прожить, чтобы счёт попыток начался заново.
+const RESTART_SETTLED_NS: u64 = 30_000_000_000;
+
+fn watch_service(pid: usize, kind: &str, rest: &str) {
+    let line = alloc::format!("{kind} {rest}");
+    let now = crate::clock::uptime_ns();
+    let gen = crate::proc::incarnation(pid);
+    let mut g = WATCHED.lock();
+    if let Some(w) = g.iter_mut().find(|w| w.line == line) {
+        w.pid = pid;
+        w.gen = gen;
+        w.started = now;
+        return;
+    }
+    g.push(Watched {
+        pid,
+        gen,
+        line,
+        tries: 0,
+        started: now,
+        not_before: 0,
+        gave_up: false,
+        ever_lived: false,
+    });
+    WATCHED_EMPTY.store(false, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Поднять умершие службы, которые просили об этом. Зовётся из холостого пути планировщика —
+/// там, где ядро не держит замков (подъём берёт их сам).
+pub fn supervise() {
+    // Самый частый случай — надзирать не за кем: холостой путь проходит здесь тысячи раз в
+    // секунду, и платить за это замком и обходом списка незачем.
+    if WATCHED_EMPTY.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let now = crate::clock::uptime_ns();
+    // Смотрим не чаще двух раз в секунду: смерть службы — не то событие, ради которого стоит
+    // опрашивать таблицу процессов в каждом обороте простоя.
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if now < NEXT.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    NEXT.store(now + 500_000_000, core::sync::atomic::Ordering::Relaxed);
+
+    // Берём ОДНУ строку за заход: подъём идёт под замком таблицы процессов, а держать наш
+    // замок поверх чужого — верный способ однажды получить взаимную блокировку.
+    let work = {
+        let mut g = WATCHED.lock();
+        let mut found = None;
+        for w in g.iter_mut() {
+            let lived = now.saturating_sub(w.started);
+            if crate::proc::alive(w.pid, w.gen) {
+                if lived > RESTART_ALIVE_NS {
+                    w.ever_lived = true;
+                }
+                if lived > RESTART_SETTLED_NS {
+                    w.tries = 0;
+                }
+                continue;
+            }
+            if w.gave_up {
+                continue;
+            }
+            // НЕ ПОДНЯЛАСЬ НИ РАЗУ — не поднимаем и впредь. Это не падение работающей службы,
+            // а отсутствие железа или неверная строка конфига, и повторять такое пять раз
+            // значит пять раз соврать человеку, что мы чиним.
+            if !w.ever_lived {
+                w.gave_up = true;
+                println!(
+                    "  [init] служба «{}» не поднялась — железа нет или строка не та; \
+                     перезапускать нечего",
+                    first_word(&w.line),
+                );
+                continue;
+            }
+            if w.tries >= RESTART_TRIES {
+                w.gave_up = true;
+                println!(
+                    "  [init] служба «{}» падает раз за разом — больше не поднимаю",
+                    first_word(&w.line),
+                );
+                continue;
+            }
+            if w.not_before == 0 {
+                w.not_before = now + RESTART_PAUSE_NS;
+                println!("  [init] служба «{}» умерла — подниму через 2 с", first_word(&w.line));
+                continue;
+            }
+            if now < w.not_before {
+                continue;
+            }
+            w.tries += 1;
+            w.not_before = 0;
+            found = Some((w.line.clone(), w.tries));
+            break;
+        }
+        found
+    };
+    let Some((line, tries)) = work else { return };
+    println!("  [init] поднимаю службу «{}» заново (попытка {tries})", first_word(&line));
+    let known = SERVICES.lock().clone();
+    let fresh = apply_with(&line, known);
+    *SERVICES.lock() = fresh;
+}
+
+fn first_word(line: &str) -> &str {
+    line.split_whitespace().nth(1).unwrap_or(line)
+}
+
+/// Кто сейчас работает службой — нужно перезапуску, чтобы `endpoint:` в поднимаемой строке
+/// указывал на живых соседей, а не на покойников.
+static SERVICES: SpinLock<Vec<(String, usize)>> = SpinLock::new(Vec::new());
+
 fn apply(config: &str) -> Vec<(String, usize)> {
-    apply_with(config, Vec::new())
+    let list = apply_with(config, Vec::new());
+    *SERVICES.lock() = list.clone();
+    list
 }
 
 /// То же, но со СПИСКОМ уже работающих сервисов: спасательный шелл поднимается поверх них
@@ -617,6 +776,7 @@ fn apply_with(config: &str, known: Vec<(String, usize)>) -> Vec<(String, usize)>
         let mut caps: Vec<usize> = Vec::new();
         let mut names: Vec<alloc::string::String> = Vec::new();
         let mut want_env = false;
+        let mut want_restart = false;
         let mut nargs = 0usize;
         // Веха 157.1 — ДВА ПРОХОДА: сперва наследуемые права, потом помеченные `!`.
         //
@@ -629,12 +789,17 @@ fn apply_with(config: &str, known: Vec<(String, usize)>) -> Vec<(String, usize)>
         // порядок токенов — дело владельца, и полагаться на его аккуратность здесь нельзя.
         for pass in 0..2 {
             for t in entry.words().skip(1) {
-                if t == "env" || t.starts_with("arg:") {
+                if t == "env" || t == "restart" || t.starts_with("arg:") {
                     if pass == 1 {
                         continue; // не-права разбираются один раз, первым проходом
                     }
                     if t == "env" {
                         want_env = true;
+                    } else if t == "restart" {
+                        // Веха 246 — ПОДНИМАТЬ ЗАНОВО, если служба умерла. Разбор в
+                        // `supervise`: пометка живёт в конфиге, потому что это решение
+                        // владельца, а не свойство программы.
+                        want_restart = true;
                     } else if let Some(a) = t.strip_prefix("arg:") {
                         // Веха 92: НЕ capability, а настройка — уходит в argv процесса. Права
                         // отвечают на «что процессу можно», аргументы — на «как ему себя вести»;
@@ -709,6 +874,9 @@ fn apply_with(config: &str, known: Vec<(String, usize)>) -> Vec<(String, usize)>
         );
         if kind == "service" {
             services.push((name.to_string(), pid));
+            if want_restart {
+                watch_service(pid, kind, entry.rest);
+            }
             // Веха 237.1 — КНОПКА ПИТАНИЯ ВОЗВРАЩАЕТСЯ, если в системе есть сервер ACPI.
             //
             // Она была выключена по умолчанию не из осторожности, а по цене: включить её
