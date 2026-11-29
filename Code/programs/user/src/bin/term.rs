@@ -1531,12 +1531,16 @@ pub extern "C" fn _start(_a0: usize, _a1: usize) -> ! {
             // Прокрутка: если кадр — это прежний, уехавший вверх, композитор сдвинет свою копию
             // сам, а мы пришлём только освободившиеся строки. Сдвигаем и `prev_cells` — тогда
             // `dirty_rows` ниже сама увидит ровно новое (Веха 120.3).
+            let mut scrolled: Option<(usize, usize)> = None;
             if out.windowed() {
                 if let Some((dy, start, run)) =
                     detect_scroll(&prev_cells, &cells, view.cols, view.rows)
                 {
                         let ch = view.cell_h();
                     out.scroll_up(&info, start * ch, (start + dy) * ch, run * ch);
+                    // Где прокрутили — скажем композитору ПОСЛЕ того, как нарисуем новые
+                    // строки: иначе он покажет кадр с уехавшим текстом и старым низом.
+                    scrolled = Some((start * ch, (start + run) * ch));
                     // Тот же сдвиг в своей памяти прошлого кадра — тогда `dirty_rows` ниже
                     // увидит ровно то, что ДЕЙСТВИТЕЛЬНО новое.
                     prev_cells.copy_within(
@@ -1727,6 +1731,11 @@ pub extern "C" fn _start(_a0: usize, _a1: usize) -> ! {
                         }
                         i += 1;
                         out.present_rows(&info, first * ch, ((last + 1) * ch).min(info.height));
+                    }
+                    // И область прокрутки — последней: к этому мигу новые строки уже
+                    // нарисованы, и композитор покажет готовый кадр, а не половину.
+                    if let Some((y0, y1)) = scrolled {
+                        out.present_rows(&info, y0, y1.min(info.height));
                     }
                 }
             }
