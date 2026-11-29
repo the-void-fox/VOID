@@ -609,13 +609,37 @@ fn wait_eapol(
         return Some(deferred.remove(0));
     }
     let until = sys::monotonic_ns() + ms * 1_000_000;
+    // Что пришло, пока мы ждали. Нужно ОТВЕТУ НА ВОПРОС «почему точка молчит»: молчание и
+    // «точка нас прогнала» выглядят одинаково — трёхсекундной тишиной, — а означают разное.
+    // Кадр отключения несёт ПРИЧИНУ, и это самое полезное число во всём разборе Wi-Fi.
+    let (mut frames, mut to_us, mut kicked) = (0u32, 0u32, None);
     loop {
         while rx.next() {
+            frames += 1;
             if let Some(b) = wpa::eapol_of(rx.frame(), mac) {
                 return Some(alloc::vec::Vec::from(b));
             }
+            if let Some((sub, tail)) = mgmt_reply(rx.frame(), mac) {
+                to_us += 1;
+                // 0xa — «вы отключены», 0xc — «вас отсоединили». Первые два байта хвоста
+                // обоих кадров — код причины.
+                if (sub == 0xa || sub == 0xc) && tail.len() >= 2 && kicked.is_none() {
+                    kicked = Some((sub, u16::from_le_bytes([tail[0], tail[1]])));
+                }
+            }
         }
         if sys::monotonic_ns() >= until {
+            match kicked {
+                Some((sub, reason)) => w(&alloc::format!(
+                    "[wifi] точка нас ПРОГНАЛА ({}), причина {} — рукопожатия не будет\n",
+                    if sub == 0xa { "отсоединение" } else { "отключение" },
+                    reason,
+                )),
+                None => w(&alloc::format!(
+                    "[wifi] за {} мс из эфира пришло кадров: {} (нам адресовано {})\n",
+                    ms, frames, to_us,
+                )),
+            }
             return None;
         }
         sys::sleep_ns(1_000_000);
