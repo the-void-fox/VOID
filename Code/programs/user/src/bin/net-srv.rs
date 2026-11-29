@@ -772,12 +772,14 @@ pub extern "C" fn _start(dev_cap: usize, _a1: usize) -> ! {
     if let Some(gw) = default_gateway(&mut iface) {
         noise("[net-srv] самопинг шлюза ".as_bytes());
         match ping(&mut iface, &mut device, &mut sockets, &mut pings, gw) {
-            Ok(rtt) => {
+            Ok((all, wait)) => {
                 if VERBOSE.load(core::sync::atomic::Ordering::Relaxed) {
                     write_ipv4(gw);
                     sys::write(": ответ за ".as_bytes());
-                    write_dec(rtt);
-                    sys::write(" мкс\n".as_bytes());
+                    write_dec(all);
+                    sys::write(" мкс (из них ожидание ".as_bytes());
+                    write_dec(wait);
+                    sys::write(")\n".as_bytes());
                 }
             }
             Err(e) => {
@@ -901,9 +903,12 @@ pub extern "C" fn _start(dev_cap: usize, _a1: usize) -> ! {
         match m.op {
             OP_PING if body.len() >= 4 => {
                 let target = Ipv4Address::new(body[0], body[1], body[2], body[3]);
-                let mut rep = [0u8; 5];
+                let mut rep = [0u8; 9];
                 match ping(&mut iface, &mut device, &mut sockets, &mut pings, target) {
-                    Ok(rtt) => rep[1..5].copy_from_slice(&(rtt as u32).to_le_bytes()),
+                    Ok((all, wait)) => {
+                        rep[1..5].copy_from_slice(&(all as u32).to_le_bytes());
+                        rep[5..9].copy_from_slice(&(wait as u32).to_le_bytes());
+                    }
                     Err(code) => rep[0] = code,
                 }
                 sys::reply(m.reply_cap, &rep);
@@ -1693,13 +1698,15 @@ fn sync_clock(
 /// Лечение: сокет, в котором пакет застрял, СПИСЫВАЕТСЯ из набора (`SocketSet::remove` — вместе с
 /// сокетом уходит и застрявший пакет, и ARP-долбёжка), а пинг переходит на следующий из пула.
 /// Пул конечен, и когда он кончится, служба скажет об этом прямо, а не соврёт «нет ответа».
+/// Отвечает ПАРОЙ: всё время запроса и отдельно ожидание ответа (оба в микросекундах).
+/// Разница между ними — наша подготовка: разрешение адреса и очередь к карте.
 fn ping(
     iface: &mut Interface,
     device: &mut sys::net_phy::VoidDevice,
     sockets: &mut SocketSet,
     pool: &mut PingPool,
     target: Ipv4Address,
-) -> Result<usize, u8> {
+) -> Result<(usize, usize), u8> {
     let started = sys::now();
     let deadline = sys::net_phy::now() + Duration::from_millis(RESOLVE_MS);
     // Веха 199.12 — отметка «сколько кадров стек отдал карте ДО пинга» (см. ветку `None` ниже).
@@ -1729,6 +1736,7 @@ fn ping(
     let payload = [0u8; 16];
     let seq_no = PING_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut sent = false;
+    let mut sent_at = started;
     let since = sys::net_phy::now();
     while !sent && sys::net_phy::now() < deadline {
         iface.poll(sys::net_phy::now(), device, sockets);
@@ -1739,6 +1747,10 @@ fn ping(
             if let Ok(buf) = s.send(repr.buffer_len(), IpAddress::Ipv4(target)) {
                 repr.emit(&mut Icmpv4Packet::new_unchecked(buf), &device_checksum(device));
                 sent = true;
+                // Веха 245.3 — отметить, КОГДА запрос лёг в очередь. Одно число «ответ за N»
+                // сваливает в кучу разрешение адреса, нашу очередь и настоящий полёт пакета,
+                // а лечатся они в разных концах системы.
+                sent_at = sys::now();
             }
         }
     }
@@ -1765,7 +1777,8 @@ fn ping(
                 Err(_) => false,
             };
             if ours {
-                answered = Some(sys::now().wrapping_sub(started));
+                let at = sys::now();
+                answered = Some((at.wrapping_sub(started), at.wrapping_sub(sent_at)));
                 break;
             }
         }
@@ -1785,7 +1798,10 @@ fn ping(
         // Веха 136: тики → микросекунды по ИЗМЕРЕННОЙ таймбазе. С прежней константой RTT на этой
         // машине печатался втрое больше настоящего — цифра выглядела правдоподобной и потому
         // никого не настораживала.
-        Some(ticks) => Ok(sys::ticks_to_ns(ticks as u64) as usize / 1000),
+        Some((ticks, wait)) => Ok((
+            sys::ticks_to_ns(ticks as u64) as usize / 1000,
+            sys::ticks_to_ns(wait as u64) as usize / 1000,
+        )),
         None => {
             // Веха 199.12 — СКОЛЬКО КАДРОВ УШЛО ЗА ЭТОТ ПИНГ. «Нет ответа» одинаково звучит и
             // когда запрос ушёл в сеть, и когда стек его вообще не отправил, — а искать эти две

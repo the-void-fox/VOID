@@ -2577,11 +2577,24 @@ fn sh_ping(args: &[Value]) -> Result<Value, EvalError> {
     if netep == sys::NO_CAP {
         return Err(EvalError::new("ping: сети нет (net.vv = #f?)"));
     }
-    let mut rep = [0u8; 5];
+    let mut rep = [0u8; 9];
     let n = sys::call(netep, 0 /* OP_PING */, &ip, &mut rep);
     if n >= 5 && rep[0] == 0 {
-        let rtt = u32::from_le_bytes([rep[1], rep[2], rep[3], rep[4]]);
-        sys::write(tf("ответ от {}: {} мкс\n", &[&ipstr, &alloc::format!("{}", rtt)]).as_bytes());
+        let all = u32::from_le_bytes([rep[1], rep[2], rep[3], rep[4]]);
+        // Веха 245.3 — МИЛЛИСЕКУНДЫ, и отдельно время самого ответа. Микросекунды сбивали с
+        // толку («ответ за 49000» читается как вечность, а это 49 мс), а одно число не
+        // различало наш путь до карты и настоящий полёт пакета.
+        let ms = |us: u32| alloc::format!("{},{:02}", us / 1000, (us % 1000) / 10);
+        let line = if n >= 9 {
+            let wait = u32::from_le_bytes([rep[5], rep[6], rep[7], rep[8]]);
+            tf(
+                "ответ от {}: {} мс (ожидание ответа {} мс, наша подготовка {} мс)\n",
+                &[&ipstr, &ms(all), &ms(wait), &ms(all.saturating_sub(wait))],
+            )
+        } else {
+            tf("ответ от {}: {} мс\n", &[&ipstr, &ms(all)])
+        };
+        sys::write(line.as_bytes());
         return Ok(Value::nil());
     }
     // Веха 199.13 — «служба не ответила» это НЕ «адрес молчит».
