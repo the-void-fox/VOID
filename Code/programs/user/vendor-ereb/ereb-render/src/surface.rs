@@ -67,6 +67,31 @@ impl Surface {
         self.height
     }
 
+    /// Сдвинуть строки `y0..y1` вверх на `dy` точек — ровно то же, что делает с общим буфером
+    /// окна его прокрутка.
+    ///
+    /// Нужно, чтобы две копии кадра (наша поверхность и буфер окна) НЕ РАСХОДИЛИСЬ: терминал
+    /// переносит в окно только изменившиеся строки, а решает, какие изменились, сравнивая с
+    /// памятью о прошлом кадре. Сдвинули одну копию, забыли другую — и полоса внизу остаётся
+    /// старой до следующего касания, потому что «не изменилась».
+    pub fn scroll_up(&mut self, y0: u32, y1: u32, dy: u32) -> bool {
+        let y1 = y1.min(self.height);
+        if dy == 0 || y1 <= y0 + dy {
+            return false;
+        }
+        let stride = self.width as usize * BYTES_PER_PIXEL;
+        let (from, to, dst) = (
+            (y0 + dy) as usize * stride,
+            y1 as usize * stride,
+            y0 as usize * stride,
+        );
+        if to > self.data.len() {
+            return false;
+        }
+        self.data.copy_within(from..to, dst);
+        true
+    }
+
     /// Сырой RGBA-буфер (для передачи в SHM/DRM).
     pub fn data(&self) -> &[u8] {
         &self.data
