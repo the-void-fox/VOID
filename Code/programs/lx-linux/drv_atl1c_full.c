@@ -45,6 +45,7 @@ extern void lx_net_set_dma_cap(uintptr_t cap);
 extern void lx_net_set_irq_cap(uintptr_t cap);
 extern void lx_net_set_netdev_cap(uintptr_t cap);
 extern void lx_net_set_diag(void (*fn)(void));
+extern void lx_net_set_resume_prep(void (*fn)(void));
 extern void lx_pci_set_cfg_cap(uintptr_t cap);
 extern int  lx_netdev_open(struct net_device *dev);
 extern int  lx_netdev_attach(struct net_device *dev);
@@ -359,6 +360,36 @@ static void atl1c_keepalive(void *arg)
 	}
 }
 
+/* Веха 245.1 — ПОДГОТОВКА ЖЕЛЕЗА ПОСЛЕ СНА.
+ *
+ * `ndo_open` поднимает кольца и движки, но PHY не трогает: в Linux его после сна поднимает
+ * отдельный путь — `atl1c_resume`. У нас этого пути нет (он `static`, и зовёт его ядро Linux
+ * через `dev_pm_ops`), поэтому повторяем его пролог теми частями, что драйвер отдаёт наружу.
+ *
+ * Без этого после пробуждения линка нет СОВСЕМ: карта открывается, передатчик остаётся
+ * выключенным, и драйвер честно говорит «провод не воткнут» — при воткнутом проводе.
+ */
+static void atl1c_after_sleep(void)
+{
+	struct net_device *ndev = pci_get_drvdata(&g_pdev);
+	struct atl1c_adapter *ad;
+	struct atl1c_hw *hw;
+	u32 data = 0;
+
+	if (!ndev)
+		return;
+	ad = netdev_priv(ndev);
+	hw = &ad->hw;
+	/* Пробуждение по сети выключить, а его отметку — прочитать (она читается-сбрасывается). */
+	AT_WRITE_REG(hw, REG_WOL_CTRL, 0);
+	AT_READ_REG(hw, REG_WOL_CTRL, &data);
+	/* И поднять PHY: сброс, затем настройка (скорости, автосогласование). Дальше линку нужны
+	 * секунды, поэтому подъём карты повторяется — см. `lx_net_pulse`. */
+	atl1c_phy_reset(hw);
+	atl1c_phy_init(hw);
+	printk("[atl1c] после сна: PHY сброшен и настроен заново, жду согласования\n");
+}
+
 /* Подъём драйвера: module_init → pci_register_driver → match по id_table → atl1c_probe. */
 static void atl1c_bringup(void *arg)
 {
@@ -456,6 +487,7 @@ static void atl1c_bringup(void *arg)
 		/* Веха 199.7 — пусть пульс спрашивает и саму карту (см. `atl1c_diag` выше). Ставим
 		 * ПОСЛЕ подъёма: до `ndo_open` регистры ещё ничего не значат. */
 		lx_net_set_diag(atl1c_diag);
+		lx_net_set_resume_prep(atl1c_after_sleep);
 
 		/* Дальше карта остаётся поднятой и обслуживает приём сама (NAPI по прерыванию). */
 		lx_task_create(atl1c_keepalive, ndev, "atl1c-idle");

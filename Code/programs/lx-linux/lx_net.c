@@ -701,9 +701,14 @@ static void lx_netdev_rx(struct sk_buff *skb)
  */
 /* Сколько раз пробовать поднять карту после сна. Линк на этой машине согласуется до пяти
  * секунд, пульс идёт раз в две — пяти попыток хватает с запасом. */
-#define LX_RESUME_TRIES 5
+#define LX_RESUME_TRIES 10
 static int lx_resume_left;
 static unsigned long lx_resume_at;
+
+/* Что сделать с ЖЕЛЕЗОМ перед переподъёмом. Ставит драйвер-обёртка: шим про PHY конкретной
+ * карты ничего не знает, а без его подъёма линк после сна не появляется вовсе. */
+static void (*lx_resume_prep)(void);
+void lx_net_set_resume_prep(void (*fn)(void)) { lx_resume_prep = fn; }
 
 /* Поднять карту заново: закрыть и открыть, как при загрузке. Если несущей ещё нет — назначить
  * повтор: драйвер проверяет линк ТОЛЬКО внутри открытия (`atl1c_check_link_status` в
@@ -715,6 +720,8 @@ static void lx_netdev_reopen(const char *why, unsigned long now_jiffies)
 	const struct net_device_ops *ops = lx_netdev_dev->netdev_ops;
 	int err;
 
+	if (lx_resume_prep)
+		lx_resume_prep();
 	if (ops && ops->ndo_stop)
 		ops->ndo_stop(lx_netdev_dev);
 	lx_netdev_dev->flags &= ~IFF_UP;
