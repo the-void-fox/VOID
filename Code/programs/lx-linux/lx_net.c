@@ -699,6 +699,36 @@ static void lx_netdev_rx(struct sk_buff *skb)
  * Отдельно — ОДИН рассказ карты сразу после подъёма, безусловный. Он стоит трёх строк на
  * загрузку и уже окупился: именно в нём был виден предел кадра в 22 байта (Веха 199.7).
  */
+/* Сколько раз пробовать поднять карту после сна. Линк на этой машине согласуется до пяти
+ * секунд, пульс идёт раз в две — пяти попыток хватает с запасом. */
+#define LX_RESUME_TRIES 5
+static int lx_resume_left;
+static unsigned long lx_resume_at;
+
+/* Поднять карту заново: закрыть и открыть, как при загрузке. Если несущей ещё нет — назначить
+ * повтор: драйвер проверяет линк ТОЛЬКО внутри открытия (`atl1c_check_link_status` в
+ * `atl1c_up`), и открыться раньше согласования значит остаться без передатчика. Этот урок уже
+ * оплачен на загрузке — там мы ждём линк ДО открытия; после сна ждать негде, поэтому
+ * переоткрываем, пока не сойдётся. */
+static void lx_netdev_reopen(const char *why, unsigned long now_jiffies)
+{
+	const struct net_device_ops *ops = lx_netdev_dev->netdev_ops;
+	int err;
+
+	if (ops && ops->ndo_stop)
+		ops->ndo_stop(lx_netdev_dev);
+	lx_netdev_dev->flags &= ~IFF_UP;
+	err = lx_netdev_open(lx_netdev_dev);
+	if (!err && netif_carrier_ok(lx_netdev_dev)) {
+		lx_resume_left = 0;
+		printk("[lx_net] %s: карта поднята, несущая ЕСТЬ\n", why);
+		return;
+	}
+	lx_resume_at = now_jiffies + 2 * HZ;
+	printk("[lx_net] %s: ndo_open вернул %d, несущей нет — повторю (осталось попыток %d)\n",
+	       why, err, lx_resume_left);
+}
+
 void lx_net_pulse(unsigned long now_jiffies)
 {
 	static unsigned long next, seen_rx, seen_tx, repeat_at;
@@ -731,16 +761,15 @@ void lx_net_pulse(unsigned long now_jiffies)
 	 * загрузке: `ndo_stop`, затем `ndo_open`. Это ровно то, что делает Linux в своём
 	 * `atl1c_resume`. */
 	if (vsys_netdev_power_lost(lx_netdev_cap)) {
-		const struct net_device_ops *ops = lx_netdev_dev->netdev_ops;
-		int err;
-
-		printk("[lx_net] устройство теряло питание — поднимаю карту заново\n");
-		if (ops && ops->ndo_stop)
-			ops->ndo_stop(lx_netdev_dev);
-		lx_netdev_dev->flags &= ~IFF_UP;
-		err = lx_netdev_open(lx_netdev_dev);
-		printk("[lx_net] после сна ndo_open вернул %d, несущая %s\n", err,
-		       netif_carrier_ok(lx_netdev_dev) ? "ЕСТЬ" : "нет (ждём согласования)");
+		lx_resume_left = LX_RESUME_TRIES;
+		lx_netdev_reopen("после сна", now_jiffies);
+		return;
+	}
+	/* Повтор: линк после сна согласуется СЕКУНДЫ, а драйвер смотрит на него ровно один раз —
+	 * внутри открытия. Не успел — передатчик остаётся выключенным навсегда. */
+	if (lx_resume_left && (long)(now_jiffies - lx_resume_at) >= 0) {
+		lx_resume_left--;
+		lx_netdev_reopen("ещё раз после сна", now_jiffies);
 		return;
 	}
 
